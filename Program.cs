@@ -190,7 +190,7 @@ namespace CodexResetRadar
             TopMost = false;
 
             Label brand = MakeLabel("CODEX RESET RADAR", 20, 18, 250, 22, 10F, FontStyle.Bold, Color.FromArgb(140, 151, 170));
-            Label title = MakeLabel("重置预告", 20, 46, 250, 34, 20F, FontStyle.Bold, Color.White);
+            Label title = MakeLabel("额度重置预告", 20, 46, 250, 34, 20F, FontStyle.Bold, Color.White);
             Controls.Add(brand);
             Controls.Add(title);
 
@@ -411,7 +411,7 @@ namespace CodexResetRadar
             statusLabel.Text = snapshot.GetStatusText();
             statusLabel.ForeColor = snapshot.StatusColor;
             countdownLabel.Text = snapshot.GetCountdownText(DateTimeOffset.UtcNow);
-            sourceLabel.Text = snapshot.SourceLabel;
+            sourceLabel.Text = snapshot.GetUsageHint(DateTimeOffset.UtcNow);
             originalEvidence = snapshot.Evidence;
             translatedEvidence = null;
             showingTranslation = false;
@@ -429,6 +429,7 @@ namespace CodexResetRadar
         {
             if (current == null) return;
             countdownLabel.Text = current.GetCountdownText(DateTimeOffset.UtcNow);
+            sourceLabel.Text = current.GetUsageHint(DateTimeOffset.UtcNow);
             tray.Text = Truncate("Codex 重置雷达 · " + countdownLabel.Text, 63);
         }
 
@@ -613,7 +614,7 @@ namespace CodexResetRadar
                 Label meta = new Label();
                 meta.Location = new Point(12, 10);
                 meta.Size = new Size(490, 20);
-                meta.ForeColor = post.IsResetCard ? Color.FromArgb(255, 188, 74) : Color.FromArgb(151, 161, 179);
+                meta.ForeColor = post.IsQuotaReset ? Color.FromArgb(255, 188, 74) : Color.FromArgb(151, 161, 179);
                 meta.Text = "#" + index.ToString(CultureInfo.InvariantCulture) + " · " + RadarClient.PostCaption(post, snapshot);
                 row.Controls.Add(meta);
 
@@ -843,6 +844,36 @@ namespace CodexResetRadar
         }
     }
 
+    internal static class ResetText
+    {
+        private static readonly Regex Card = new Regex(
+            @"\b(?:banked|on[-\s]demand|redeemable|manual|saved)[-\s]+(?:(?:codex|usage|limit|full)[-\s]+){0,3}resets?\b"
+            + @"|\bresets?[-\s]+(?:cards?|bank|vouchers?|credits?|coupons?|tokens?)\b"
+            + @"|\bresets?\b[^.!?\r\n]{0,45}\b(?:redeem(?:able)?|apply on demand|use later|use on demand)\b"
+            + @"|重置卡", RegexOptions.IgnoreCase);
+        private static readonly Regex Direct = new Regex(
+            @"\b(?:global|hard|full|automatic|direct|forced)\s+(?:(?:codex|usage|limit)\s+){0,3}reset\b"
+            + @"|\breset(?:ting)?\b[^.!?\r\n]{0,45}\b(?:usage|rate|weekly)\s+limits?\b"
+            + @"|\b(?:usage|rate|weekly)\s+limits?\b[^.!?\r\n]{0,45}\breset\b", RegexOptions.IgnoreCase);
+
+        internal static bool MentionsCard(string text) { return !string.IsNullOrEmpty(text) && Card.IsMatch(text); }
+        internal static bool ExplicitQuota(string text) { return !string.IsNullOrEmpty(text) && Direct.IsMatch(text); }
+
+        // In a mixed announcement only the independently described quota reset
+        // can supply a time. Keep the original text for the recent messages list.
+        internal static string ForQuota(string text)
+        {
+            if (!MentionsCard(text)) return text ?? string.Empty;
+            List<string> clauses = new List<string>();
+            foreach (string part in Regex.Split(text, @"(?<=[.!?])\s+|[\r\n;]+|\s+(?:plus|and|but|alongside)\s+|,\s+(?=(?:a\s+)?(?:banked|global|hard|full)\b)", RegexOptions.IgnoreCase))
+            {
+                if (!MentionsCard(part) && ExplicitQuota(part) && !Regex.IsMatch(part, @"\b(?:not|no|instead of|rather than)\b", RegexOptions.IgnoreCase))
+                    clauses.Add(part.Trim());
+            }
+            return string.Join(" ", clauses);
+        }
+    }
+
     internal sealed class RecentPost
     {
         internal string Id;
@@ -850,32 +881,42 @@ namespace CodexResetRadar
         internal string Url;
         internal string ParentId;
         internal bool InheritedResetContext;
+        internal bool Banked;
         internal bool IsOriginalPost;
         internal DateTimeOffset PublishedUtc;
 
-        internal bool IsResetCard
+        internal string QuotaText
         {
-            get { return IsResetCardText(Text) || InheritedResetContext; }
+            get { return Banked ? string.Empty : ResetText.ForQuota(Text); }
+        }
+
+        internal bool IsBanked
+        {
+            get { return Banked || (!string.IsNullOrWhiteSpace(Text) && QuotaText.Length == 0); }
+        }
+
+        internal bool IsQuotaReset
+        {
+            get { return !IsBanked && (IsQuotaResetText(QuotaText) || InheritedResetContext); }
         }
 
         internal string KindLabel
         {
             get
             {
+                if (IsBanked) return "重置卡";
+                if (IsQuotaReset && RadarClient.LooksConfirmed(QuotaText)) return "额度已重置";
+                if (IsQuotaReset) return "额度重置";
                 if (!IsOriginalPost && !string.IsNullOrEmpty(Id) && !string.IsNullOrEmpty(Text)) return "公开记录";
-                if (!string.IsNullOrEmpty(Text) && Text.ToLowerInvariant().Contains("banked reset")) return "重置卡";
-                if (IsResetCard && RadarClient.LooksConfirmed(Text)) return "已重置";
-                if (InheritedResetContext) return "重置预告";
-                if (IsResetCard) return "重置信号";
                 return string.IsNullOrWhiteSpace(Text) ? "公开消息" : "普通消息";
             }
         }
 
-        internal static bool IsResetCardText(string text)
+        internal static bool IsQuotaResetText(string text)
         {
             if (string.IsNullOrWhiteSpace(text)) return false;
             string lower = text.ToLowerInvariant();
-            if (lower.Contains("banked reset")) return true;
+            if (ResetText.ExplicitQuota(text)) return true;
             if (Regex.IsMatch(lower, @"(?:^|[.!?\r\n])\s*(?:the\s+)?reset\s+(?:(?:will\s+)?(?:lands?|arrives?)|by|at)\b"
                 + @"|\bwe\s+reset\s+again\b|\b(?:the\s+)?reset\s+is\s+(?:done|complete)\b")
                 && !Regex.IsMatch(lower, @"\b(?:password|factory|device)\s+reset\b")) return true;
@@ -900,6 +941,7 @@ namespace CodexResetRadar
         internal bool IsObservation;
         internal DateTimeOffset? ObservedPostUtc;
         internal bool HasOfficialWindow;
+        internal bool QuotaResetAnnounced;
         internal string NoticeText;
         internal int Probability24;
         internal int Probability48;
@@ -955,6 +997,17 @@ namespace CodexResetRadar
             if (LocalQuota != null) return LocalQuota.GetRefreshText(now);
             if (Mode == RadarMode.Experimental) return "暂无可核实的倒计时";
             return "暂无可核实的倒计时";
+        }
+
+        internal string GetUsageHint(DateTimeOffset now)
+        {
+            if (!QuotaResetAnnounced || Mode != RadarMode.OfficialWindow || !TargetUtc.HasValue || TargetUtc.Value <= now || !IsActionable)
+                return SourceLabel;
+            LocalQuotaWindow weekly = LocalQuota == null ? null : LocalQuota.GeneralWeeklyWindow();
+            if (weekly == null || weekly.ResetUtc <= now) return "额度即将重置 · 可尽快使用剩余额度";
+            double remaining = Math.Max(0, 100 - weekly.UsedPercent);
+            if (remaining <= 0) return "本周额度已用完 · 等待重置";
+            return "本周还剩 " + remaining.ToString("0.##", CultureInfo.InvariantCulture) + "% · 建议尽快用完";
         }
     }
 
@@ -1380,26 +1433,11 @@ namespace CodexResetRadar
             }
             feedJson = await EnrichLatestFeedPostAsync(feedJson, now);
 
-            List<RecentPost> timelinePosts = MergeAllRecentPosts(ParseXProfilePosts(xProfileHtml), ParseDayclawPosts(dayclawJson));
-            List<RecentPost> allPosts = MergeAllRecentPosts(ParseFeedPosts(feedJson), timelinePosts);
-            List<RecentPost> posts = LimitRecentPosts(allPosts, 10);
-            RadarSnapshot timeline = ParseRecentTimeline(allPosts, now);
-            RadarSnapshot feedResult = null;
-            if (!string.IsNullOrEmpty(feedJson)) feedResult = ParseFeed(feedJson, forecastJson, now);
-            RadarSnapshot dayclawResult = null;
-            if (feedResult == null && !string.IsNullOrEmpty(dayclawJson)) dayclawResult = ParseDayclaw(dayclawJson, forecastJson, now);
-
-            RadarSnapshot result = ChooseRecentSignal(timeline, feedResult) ?? dayclawResult ?? ParseForecast(forecastJson, now);
-            if (result == null && posts.Count > 0)
-            {
-                result = QuietSnapshot(null);
-                result.SourceUrl = posts[0].Url;
-                result.Evidence = "最近公开内容：" + CleanEvidence(posts[0].Text);
-            }
+            RadarSnapshot result = ParsePublic(feedJson, forecastJson, dayclawJson, xProfileHtml, now);
             if (result == null) throw new InvalidOperationException("主源和备用源均不可用：" + (feedError == null ? "没有可解析的公开消息" : feedError.Message));
-            result.RecentPosts = posts;
             if (feedError != null)
             {
+                List<RecentPost> posts = result.RecentPosts;
                 string newest = posts.Count == 0 ? "无可用原帖" : "最近原帖 " + posts[0].PublishedUtc.LocalDateTime.ToString("MM-dd HH:mm");
                 result.PublicFeedWarning = (usingCachedFeed ? "主源暂不可用 · 已用上次数据" : "主源暂不可用 · 仅备用源") + " · " + newest;
             }
@@ -1444,29 +1482,98 @@ namespace CodexResetRadar
                 string forecast = Str(Get(envelope, "forecast"));
                 string dayclaw = Str(Get(envelope, "dayclaw"));
                 string xProfile = Str(Get(envelope, "x_profile"));
-                List<RecentPost> timelinePosts = MergeAllRecentPosts(ParseXProfilePosts(xProfile), ParseDayclawPosts(dayclaw));
-                List<RecentPost> allPosts = MergeAllRecentPosts(ParseFeedPosts(feed), timelinePosts);
-                List<RecentPost> posts = LimitRecentPosts(allPosts, 10);
-                RadarSnapshot timeline = ParseRecentTimeline(allPosts, now);
-                RadarSnapshot feedResult = string.IsNullOrEmpty(feed) ? null : ParseFeed(feed, forecast, now);
-                RadarSnapshot result = ChooseRecentSignal(timeline, feedResult);
-                if (result == null && !string.IsNullOrEmpty(dayclaw)) result = ParseDayclaw(dayclaw, forecast, now);
-                if (result == null) result = ParseForecast(forecast, now);
-                if (result == null && posts.Count > 0)
-                {
-                    result = QuietSnapshot(null);
-                    result.SourceUrl = posts[0].Url;
-                    result.Evidence = "最近公开内容：" + CleanEvidence(posts[0].Text);
-                }
+                RadarSnapshot result = ParsePublic(feed, forecast, dayclaw, xProfile, now);
                 if (result != null)
                 {
-                    result.RecentPosts = posts;
+                    List<RecentPost> posts = result.RecentPosts;
                     result.PublicFeedWarning = "离线缓存 · " + (posts.Count == 0 ? "无可用原帖" : "最新原帖 " + posts[0].PublishedUtc.LocalDateTime.ToString("MM-dd HH:mm"));
                 }
                 return result;
             }
             catch { }
             return null;
+        }
+
+        private static Dictionary<string, object> ReadSource(string body)
+        {
+            if (string.IsNullOrEmpty(body)) return null;
+            try { return DictOrNull(Json.DeserializeObject(body)); }
+            catch { return null; }
+        }
+
+        // Classification belongs to the post ID, not just the longest copy of the
+        // text. A truncated forecast, reply or archive can omit the word "banked".
+        private static bool IsCardRecord(Dictionary<string, object> item)
+        {
+            if (item == null) return false;
+            foreach (string key in new[] { "reset_kind", "reset_type", "kind", "type" })
+            {
+                if (Regex.IsMatch(Str(Get(item, key)), @"^(?:banked(?:[_-]reset)?|reset[_-]card)$", RegexOptions.IgnoreCase)) return true;
+            }
+            string body = Str(Get(item, "text"));
+            foreach (string key in new[] { "summary", "content", "title" })
+            {
+                string value = Str(Get(item, key));
+                if (value.Length > body.Length) body = value;
+            }
+            if (ResetText.MentionsCard(body)) return ResetText.ForQuota(body).Length == 0;
+            if (ResetText.ExplicitQuota(body)) return false;
+            if (Get(item, "banked_state") != null || (Str(Get(item, "type")) == "credits" && body.ToLowerInvariant().Contains("reset"))) return true;
+            if (ResetText.MentionsCard(Str(Get(DictOrNull(Get(item, "window")), "label")))
+                || ResetText.MentionsCard(Str(Get(DictOrNull(Get(item, "official_window")), "label")))) return true;
+            IEnumerable tags = Get(item, "reason_tags") as IEnumerable;
+            if (tags != null) foreach (object tag in tags) if (Str(tag) == "banked") return true;
+            return false;
+        }
+
+        private static void IndexCard(HashSet<string> cards, Dictionary<string, object> item, string key)
+        {
+            if (!IsCardRecord(item)) return;
+            string id = Str(Get(item, key));
+            if (!string.IsNullOrEmpty(id)) cards.Add(id);
+        }
+
+        private static RadarSnapshot ParsePublic(string feedJson, string forecastJson, string dayclawJson, string xProfile, DateTimeOffset now)
+        {
+            var feed = ReadSource(feedJson);
+            var forecast = ReadSource(forecastJson);
+            var dayclaw = ReadSource(dayclawJson);
+            var cards = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var item in DictList(Get(feed, "events"))) IndexCard(cards, item, "id");
+            foreach (var item in DictList(Get(feed, "tweets"))) IndexCard(cards, item, "id");
+            foreach (var item in DictList(Get(feed, "banked_observations"))) IndexCard(cards, item, "id");
+            foreach (var item in DictList(Get(dayclaw, "items"))) IndexCard(cards, item, "external_id");
+            IndexCard(cards, DictOrNull(Get(forecast, "official_signal")), "tweet_id");
+            IndexCard(cards, DictOrNull(Get(forecast, "latest_alert")), "id");
+            var outlook = DictOrNull(Get(forecast, "reset_outlook"));
+            IndexCard(cards, DictOrNull(Get(outlook, "display_signal")), "tweet_id");
+
+            var inputs = ParseFeedPosts(feed);
+            inputs.AddRange(ParseDayclawPosts(dayclaw));
+            inputs.AddRange(ParseXProfilePosts(xProfile));
+            foreach (RecentPost post in inputs) if (post.IsBanked) cards.Add(post.Id);
+            // A short card-only excerpt may omit a second, explicit global reset.
+            // In that case parse only that clause and ignore unattributed windows.
+            foreach (RecentPost post in inputs)
+                post.Banked = cards.Contains(post.Id) && !(ResetText.MentionsCard(post.Text) && post.QuotaText.Length > 0);
+            var all = MergeAllRecentPosts(inputs, null);
+            foreach (RecentPost post in all)
+                if (post.IsBanked || ResetText.MentionsCard(post.Text)) cards.Add(post.Id);
+
+            RadarSnapshot timeline = ParseRecentTimeline(all, now);
+            RadarSnapshot records = feed != null ? ParseFeedEvents(feed, cards, now)
+                : dayclaw != null ? ParseDayclaw(dayclaw, cards, now) : null;
+            RadarSnapshot prediction = ParseForecast(forecast, cards, now);
+            if (prediction != null && !prediction.IsActionable && records != null && !records.IsActionable)
+            {
+                prediction.SourceUrl = records.SourceUrl;
+                prediction.Evidence += Environment.NewLine + records.Evidence;
+                records = prediction;
+            }
+            RadarSnapshot result = ChooseRecentSignal(timeline, ChooseRecentSignal(records, prediction));
+            if (result == null && (all.Count > 0 || cards.Count > 0)) result = QuietSnapshot(null);
+            if (result != null) result.RecentPosts = LimitRecentPosts(all, 10);
+            return result;
         }
 
         private static async Task<string> DownloadAsync(string url)
@@ -1490,7 +1597,7 @@ namespace CodexResetRadar
                 foreach (Dictionary<string, object> item in events)
                 {
                     if (!string.Equals(Str(Get(item, "type")), "reset", StringComparison.OrdinalIgnoreCase)) continue;
-                    if (IsMonitoringRecord(item)) continue;
+                    if (IsMonitoringRecord(item) || IsCardRecord(item)) continue;
                     DateTimeOffset announced;
                     if (!TryDate(Get(item, "announced_at"), out announced) || announced > now || (now - announced).TotalDays >= 3) continue;
                     string id = Str(Get(item, "id"));
@@ -1554,13 +1661,11 @@ namespace CodexResetRadar
             catch { return string.Empty; }
         }
 
-        private static List<RecentPost> ParseDayclawPosts(string dayclawJson)
+        private static List<RecentPost> ParseDayclawPosts(Dictionary<string, object> root)
         {
             List<RecentPost> posts = new List<RecentPost>();
-            if (string.IsNullOrEmpty(dayclawJson)) return posts;
             try
             {
-                Dictionary<string, object> root = Dict(Json.DeserializeObject(dayclawJson));
                 foreach (Dictionary<string, object> item in DictList(Get(root, "items")))
                 {
                     DateTimeOffset published;
@@ -1577,13 +1682,11 @@ namespace CodexResetRadar
             return posts;
         }
 
-        private static List<RecentPost> ParseFeedPosts(string feedJson)
+        private static List<RecentPost> ParseFeedPosts(Dictionary<string, object> root)
         {
             List<RecentPost> posts = new List<RecentPost>();
-            if (string.IsNullOrEmpty(feedJson)) return posts;
             try
             {
-                Dictionary<string, object> root = Dict(Json.DeserializeObject(feedJson));
                 foreach (Dictionary<string, object> item in DictList(Get(root, "events")))
                 {
                     // This is a monitoring timestamp, never the publication time of the quoted tweet.
@@ -1591,6 +1694,8 @@ namespace CodexResetRadar
                     DateTimeOffset published;
                     if (!TryDate(Get(item, "announced_at"), out published)) continue;
                     string text = Str(Get(item, "summary"));
+                    string body = Str(Get(item, "text"));
+                    if (body.Length > text.Length) text = body;
                     if (string.IsNullOrWhiteSpace(text)) text = Str(Get(item, "content"));
                     string id = Str(Get(item, "id"));
                     string url = Str(Get(item, "url"));
@@ -1705,18 +1810,21 @@ namespace CodexResetRadar
             AddRecentPosts(unique, primary);
             AddRecentPosts(unique, secondary);
             List<RecentPost> merged = new List<RecentPost>(unique.Values);
+            // Resolve parents before their replies, regardless of source order.
+            merged.Sort(delegate(RecentPost left, RecentPost right) { return left.PublishedUtc.CompareTo(right.PublishedUtc); });
             foreach (RecentPost post in merged)
             {
                 post.InheritedResetContext = false;
                 RecentPost parent;
                 if (!string.IsNullOrEmpty(post.ParentId) && unique.TryGetValue(post.ParentId, out parent)
                     && post.PublishedUtc >= parent.PublishedUtc && (post.PublishedUtc - parent.PublishedUtc).TotalHours <= 24
-                    && parent.IsResetCard && Regex.IsMatch(post.Text, @"\b(?:land|lands|landing|arrive|arriving|done|propagated|by\s+(?:midnight|eod))\b", RegexOptions.IgnoreCase))
+                    && Regex.IsMatch(post.Text, @"\b(?:land|lands|landing|arrive|arriving|done|propagated|by\s+(?:midnight|eod))\b", RegexOptions.IgnoreCase))
                 {
-                    post.InheritedResetContext = true;
+                    if (parent.IsBanked && !ResetText.ExplicitQuota(post.Text)) post.Banked = true;
+                    post.InheritedResetContext = !post.IsBanked && parent.IsQuotaReset;
                 }
             }
-            merged.Sort(delegate(RecentPost left, RecentPost right) { return right.PublishedUtc.CompareTo(left.PublishedUtc); });
+            merged.Reverse();
             return merged;
         }
 
@@ -1747,41 +1855,28 @@ namespace CodexResetRadar
         internal static string PostCaption(RecentPost post, RadarSnapshot snapshot)
         {
             string caption = post.KindLabel + (post.IsOriginalPost ? " · 发布 " : " · 记录 ") + post.PublishedUtc.LocalDateTime.ToString("MM-dd HH:mm");
+            if (post.IsBanked) return caption + " · 无需提前用完额度";
             if (snapshot != null && snapshot.SourceUrl == post.Url && snapshot.TargetUtc.HasValue
                 && (snapshot.Mode == RadarMode.OfficialWindow || snapshot.Mode == RadarMode.WindowElapsed))
                 return caption + " · " + snapshot.GetStatusText();
             if (snapshot != null && snapshot.SourceUrl == post.Url && snapshot.IsObservation)
                 return caption + " · " + snapshot.GetStatusText();
-            if (!post.IsResetCard || LooksConfirmed(post.Text)) return caption;
-            if (IsUnzonedEod(post.Text)) return caption + " · EOD 未注明时区";
+            string text = post.QuotaText;
+            if (!post.IsQuotaReset || LooksConfirmed(text)) return caption;
+            if (IsUnzonedEod(text)) return caption + " · EOD 未注明时区";
             string note;
-            DateTimeOffset? target = InferExplicitTarget(post.Text, post.PublishedUtc, false, post.InheritedResetContext, out note);
-            return target.HasValue ? caption + " · " + RadarSnapshot.FormatTarget(target.Value, IsDeadlinePhrase(post.Text), IsApproximatePhrase(post.Text)) : caption;
+            DateTimeOffset? target = InferExplicitTarget(text, post.PublishedUtc, false, post.InheritedResetContext, out note);
+            return target.HasValue ? caption + " · " + RadarSnapshot.FormatTarget(target.Value, IsDeadlinePhrase(text), IsApproximatePhrase(text)) : caption;
         }
 
         private static RadarSnapshot ParseRecentTimeline(List<RecentPost> posts, DateTimeOffset now)
         {
             if (posts == null) return null;
-            RadarSnapshot banked = null;
             foreach (RecentPost post in posts)
             {
-                if (post.PublishedUtc > now || (now - post.PublishedUtc).TotalDays >= 3 || !post.IsResetCard) continue;
-                if (banked == null && (now - post.PublishedUtc).TotalHours < 24 &&
-                    Regex.IsMatch(post.Text, @"\bbanked reset (?:is online|is available|has been activated)\b", RegexOptions.IgnoreCase)
-                    && !post.Text.Contains("?") && !HasCancelledReset(post.Text.ToLowerInvariant()))
-                {
-                    banked = new RadarSnapshot
-                    {
-                        Mode = RadarMode.UntimedNotice, StatusTitle = "重置卡上线公告",
-                        NoticeText = "请查看账号重置卡",
-                        SourceLabel = "公开消息 · 个人到账情况待核实",
-                        Evidence = "公告时间（本地）：" + post.PublishedUtc.LocalDateTime.ToString("yyyy-MM-dd HH:mm")
-                            + Environment.NewLine + "重置卡需单独查看，周额度是否刷新以账号读数为准。" + Environment.NewLine + CleanEvidence(post.Text),
-                        SourceUrl = post.Url, ActionableId = post.Id + "|banked",
-                        SignalUtc = post.PublishedUtc, IsActionable = true
-                    };
-                }
-                if (LooksConfirmed(post.Text) && (now - post.PublishedUtc).TotalHours < 24)
+                if (post.PublishedUtc > now || (now - post.PublishedUtc).TotalDays >= 3 || !post.IsQuotaReset) continue;
+                string text = post.QuotaText;
+                if (LooksConfirmed(text) && (now - post.PublishedUtc).TotalHours < 24)
                 {
                     return new RadarSnapshot
                     {
@@ -1796,14 +1891,14 @@ namespace CodexResetRadar
                     };
                 }
                 string timeNote;
-                DateTimeOffset? target = InferExplicitTarget(post.Text, post.PublishedUtc, false, post.InheritedResetContext, out timeNote);
-                if (!target.HasValue && (now - post.PublishedUtc).TotalHours < 48 && IsUnzonedEod(post.Text))
+                DateTimeOffset? target = InferExplicitTarget(text, post.PublishedUtc, false, post.InheritedResetContext, out timeNote);
+                if (!target.HasValue && (now - post.PublishedUtc).TotalHours < 48 && IsUnzonedEod(text))
                 {
                     return new RadarSnapshot
                     {
                         Mode = RadarMode.UntimedNotice,
                         StatusTitle = "公开重置预告 · 未注明时区",
-                        NoticeText = Regex.IsMatch(post.Text, @"\btomorrow\b", RegexOptions.IgnoreCase) ? "原帖所说的次日结束前" : "发帖当天结束前",
+                        NoticeText = Regex.IsMatch(text, @"\btomorrow\b", RegexOptions.IgnoreCase) ? "原帖所说的次日结束前" : "发帖当天结束前",
                         SourceLabel = "原文 EOD · 无法换算具体时刻",
                         Evidence = "原文 EOD 指一天结束前，未提供时区或准确时刻。" + Environment.NewLine
                             + "发帖时间（本地）：" + post.PublishedUtc.LocalDateTime.ToString("yyyy-MM-dd HH:mm")
@@ -1819,34 +1914,23 @@ namespace CodexResetRadar
                     Mode = future ? RadarMode.OfficialWindow : RadarMode.WindowElapsed,
                     StatusTitle = future ? "检测到公开重置预告" : "公开时间窗已到，等待确认",
                     SourceLabel = post.InheritedResetContext ? "X 回复 · 承接上文重置预告" : "X 公开原帖",
-                    Evidence = TimedEvidence(post.Text, timeNote, target.Value, IsDeadlinePhrase(post.Text)),
+                    Evidence = TimedEvidence(text, timeNote, target.Value, IsDeadlinePhrase(text)),
                     SourceUrl = post.Url,
                     ActionableId = post.Id + (future ? "|window" : "|elapsed"),
                     SignalUtc = post.PublishedUtc,
                     TargetUtc = target,
-                    IsDeadline = IsDeadlinePhrase(post.Text),
-                    IsApproximate = IsApproximatePhrase(post.Text),
+                    QuotaResetAnnounced = true,
+                    IsDeadline = IsDeadlinePhrase(text),
+                    IsApproximate = IsApproximatePhrase(text),
                     IsActionable = true
                 };
             }
-            return banked;
+            return null;
         }
 
         private static bool IsMonitoringRecord(Dictionary<string, object> item)
         {
             return Str(Get(item, "source")) == "operator-observed" && Str(Get(item, "observation_result")) == "reset_observed";
-        }
-
-        private static RadarSnapshot ParseFeed(string feedJson, string forecastJson, DateTimeOffset now)
-        {
-            RadarSnapshot events = ParseFeedEvents(feedJson, now);
-            RadarSnapshot forecast = ParseForecast(forecastJson, now);
-            if (forecast == null) return events;
-            if (forecast.IsActionable) return ChooseRecentSignal(events, forecast);
-            if (events.IsActionable) return events;
-            forecast.SourceUrl = events.SourceUrl;
-            forecast.Evidence += Environment.NewLine + events.Evidence;
-            return forecast;
         }
 
         private static DateTimeOffset? OriginalPostTime(Dictionary<string, object> root, string id)
@@ -1859,9 +1943,8 @@ namespace CodexResetRadar
             return null;
         }
 
-        private static RadarSnapshot ParseFeedEvents(string feedJson, DateTimeOffset now)
+        private static RadarSnapshot ParseFeedEvents(Dictionary<string, object> root, HashSet<string> cards, DateTimeOffset now)
         {
-            Dictionary<string, object> root = Dict(Json.DeserializeObject(feedJson));
             List<Dictionary<string, object>> events = DictList(Get(root, "events"));
             foreach (Dictionary<string, object> evt in events)
             {
@@ -1873,6 +1956,7 @@ namespace CodexResetRadar
             foreach (Dictionary<string, object> evt in events)
             {
                 if (!string.Equals(Str(Get(evt, "type")), "reset", StringComparison.OrdinalIgnoreCase)) continue;
+                if (cards.Contains(Str(Get(evt, "id"))) || IsCardRecord(evt)) continue;
                 bool observation = IsMonitoringRecord(evt);
                 DateTimeOffset announced;
                 bool dated = TryDate(Get(evt, "announced_at"), out announced);
@@ -1881,7 +1965,8 @@ namespace CodexResetRadar
                 bool recent = dated && announced <= now && (now - announced).TotalDays < 3;
                 string verification = Str(Get(evt, "reset_verification_status"));
                 string state = Str(Get(evt, "announcement_state"));
-                string summary = Str(Get(evt, "summary"));
+                string raw = Str(Get(evt, "summary"));
+                string summary = ResetText.ForQuota(raw);
                 bool archivedCompletion = string.Equals(Str(Get(evt, "source")), "archive", StringComparison.OrdinalIgnoreCase)
                     && string.Equals(Str(Get(evt, "reset_kind")), "hard", StringComparison.OrdinalIgnoreCase)
                     && Regex.IsMatch(summary, @"\b(?:landed|arrived|propagated|processed|confirmed)\b|\band\s+reset\.\s*enjoy\b", RegexOptions.IgnoreCase);
@@ -1911,10 +1996,11 @@ namespace CodexResetRadar
                 DateTimeOffset? target = null;
                 Dictionary<string, object> window = DictOrNull(Get(evt, "official_window"));
                 DateTimeOffset end = default(DateTimeOffset);
-                bool structured = window != null && TryDate(Get(window, "end_at"), out end);
+                // A mixed post can have a structured time for the card alone.
+                bool structured = raw == summary && window != null && TryDate(Get(window, "end_at"), out end);
                 if (structured) target = end;
-                else if (dated && !confirmed) target = InferExplicitTarget(Str(Get(evt, "summary")), announced, false, out timeNote);
-                bool deadline = IsDeadlineWindow(window, summary);
+                else if (dated && !confirmed) target = InferExplicitTarget(summary, announced, false, out timeNote);
+                bool deadline = IsDeadlineWindow(structured ? window : null, summary);
                 if (!target.HasValue || (!recent && dated) || confirmed) continue;
                 bool future = target.Value > now;
                 if (!future && (!recent || (now - target.Value).TotalHours >= 24)) continue;
@@ -1931,6 +2017,7 @@ namespace CodexResetRadar
                     TargetUtc = target,
                     IsDeadline = deadline,
                     HasOfficialWindow = structured,
+                    QuotaResetAnnounced = true,
                     IsApproximate = IsApproximatePhrase(summary),
                     IsActionable = true
                 };
@@ -1939,19 +2026,20 @@ namespace CodexResetRadar
             return QuietSnapshot(latestReset);
         }
 
-        private static RadarSnapshot ParseDayclaw(string dayclawJson, string forecastJson, DateTimeOffset now)
+        private static RadarSnapshot ParseDayclaw(Dictionary<string, object> root, HashSet<string> cards, DateTimeOffset now)
         {
-            Dictionary<string, object> root = Dict(Json.DeserializeObject(dayclawJson));
             List<Dictionary<string, object>> items = DictList(Get(root, "items"));
             SortNewestFirst(items, "published_at");
             foreach (Dictionary<string, object> item in items)
             {
+                if (cards.Contains(Str(Get(item, "external_id"))) || IsCardRecord(item)) continue;
                 string text = Str(Get(item, "content"));
                 if (string.IsNullOrEmpty(text)) text = Str(Get(item, "title"));
+                text = ResetText.ForQuota(text);
                 DateTimeOffset published;
                 if (!TryDate(Get(item, "published_at"), out published)) continue;
                 if (published > now || (now - published).TotalDays >= 3) continue;
-                if (LooksConfirmed(text) && (now - published).TotalHours < 24)
+                if (ContainsResetContext(text.ToLowerInvariant()) && LooksConfirmed(text) && (now - published).TotalHours < 24)
                 {
                     return new RadarSnapshot
                     {
@@ -1979,6 +2067,7 @@ namespace CodexResetRadar
                         SourceUrl = Str(Get(item, "url")),
                         ActionableId = Str(Get(item, "external_id")) + (future ? "|window" : "|elapsed"),
                         SignalUtc = published,
+                        QuotaResetAnnounced = !timeNote.Contains("日期估算"),
                         IsDeadline = IsDeadlinePhrase(text),
                         IsApproximate = IsApproximatePhrase(text),
                         TargetUtc = target,
@@ -1987,21 +2076,20 @@ namespace CodexResetRadar
                 }
             }
 
-            RadarSnapshot experimental = ParseForecast(forecastJson, now);
-            return experimental ?? QuietSnapshot(items.Count > 0 ? items[0] : null);
+            return QuietSnapshot(null);
         }
 
-        private static RadarSnapshot ParseForecast(string forecastJson, DateTimeOffset now)
+        private static RadarSnapshot ParseForecast(Dictionary<string, object> root, HashSet<string> cards, DateTimeOffset now)
         {
-            if (string.IsNullOrEmpty(forecastJson)) return null;
+            if (root == null) return null;
             try
             {
-                Dictionary<string, object> root = Dict(Json.DeserializeObject(forecastJson));
                 Dictionary<string, object> officialSignal = DictOrNull(Get(root, "official_signal"));
                 Dictionary<string, object> signalWindow = officialSignal == null ? null : DictOrNull(Get(officialSignal, "window"));
                 DateTimeOffset announced;
                 DateTimeOffset end;
-                if (officialSignal != null && signalWindow != null
+                if (officialSignal != null && signalWindow != null && !ResetText.MentionsCard(Str(Get(officialSignal, "summary")))
+                    && !cards.Contains(Str(Get(officialSignal, "tweet_id"))) && !IsCardRecord(officialSignal)
                     && TryDate(Get(officialSignal, "at"), out announced) && announced <= now && (now - announced).TotalDays < 3
                     && TryDate(Get(signalWindow, "end_at"), out end) && (end > now || (now - end).TotalHours < 24))
                 {
@@ -2009,6 +2097,10 @@ namespace CodexResetRadar
                     string summary = Str(Get(officialSignal, "summary"));
                     string sourceUrl = Str(Get(officialSignal, "url"));
                     string id = Str(Get(officialSignal, "tweet_id"));
+                    var display = DictOrNull(Get(DictOrNull(Get(root, "reset_outlook")), "display_signal"));
+                    bool direct = Str(Get(officialSignal, "reset_type")) == "global"
+                        || (id.Length > 0 && Str(Get(display, "tweet_id")) == id && Str(Get(display, "reset_type")) == "global")
+                        || RecentPost.IsQuotaResetText(summary);
                     bool deadline = IsDeadlineWindow(signalWindow, summary);
                     return new RadarSnapshot
                     {
@@ -2018,6 +2110,7 @@ namespace CodexResetRadar
                         Evidence = TimedEvidence(summary, "时间窗来自公开源的结构化标注。", end, deadline),
                         SourceUrl = sourceUrl,
                         ActionableId = id + (future ? "|signal-window" : "|signal-elapsed"),
+                        QuotaResetAnnounced = direct,
                         IsDeadline = deadline,
                         SignalUtc = announced,
                         TargetUtc = end,
@@ -2231,7 +2324,7 @@ namespace CodexResetRadar
 
         private static bool IsDeadlinePhrase(string text)
         {
-            return !string.IsNullOrEmpty(text) && Regex.IsMatch(TimingContext(text), @"\b(?:before|by|no\s+later\s+than|eod|end\s+of\s+day)\b", RegexOptions.IgnoreCase);
+            return !string.IsNullOrEmpty(text) && Regex.IsMatch(TimingContext(text), @"\b(?:before|by|within|no\s+later\s+than|eod|end\s+of\s+day)\b", RegexOptions.IgnoreCase);
         }
 
         private static void SortNewestFirst(List<Dictionary<string, object>> items, string dateKey)
@@ -2248,7 +2341,7 @@ namespace CodexResetRadar
 
         private static bool ContainsResetContext(string lower)
         {
-            return RecentPost.IsResetCardText(lower) || (lower.Contains("reset") && (lower.Contains("codex") || lower.Contains("usage") || lower.Contains("limit") || lower.Contains("surprise")));
+            return RecentPost.IsQuotaResetText(lower) || (lower.Contains("reset") && lower.Contains("surprise"));
         }
 
         internal static bool LooksConfirmed(string text)
@@ -2351,12 +2444,12 @@ namespace CodexResetRadar
 
         internal static RadarSnapshot ParseFeedForTests(string feed, string forecast, DateTimeOffset now)
         {
-            return ParseFeed(feed, forecast, now);
+            return ParsePublic(feed, forecast, null, null, now);
         }
 
         internal static RadarSnapshot ParseDayclawForTests(string dayclaw, string forecast, DateTimeOffset now)
         {
-            return ParseDayclaw(dayclaw, forecast, now);
+            return ParsePublic(null, forecast, dayclaw, null, now);
         }
 
         internal static List<RecentPost> ParseXProfileForTests(string html)
@@ -2366,7 +2459,7 @@ namespace CodexResetRadar
 
         internal static List<RecentPost> ParseFeedPostsForTests(string feed)
         {
-            return ParseFeedPosts(feed);
+            return ParseFeedPosts(ReadSource(feed));
         }
 
         internal static RadarSnapshot ParseRecentTimelineForTests(List<RecentPost> posts, DateTimeOffset now)
@@ -2392,7 +2485,7 @@ namespace CodexResetRadar
 
     internal static class ReleaseUpdater
     {
-        internal const string CurrentVersion = "1.0.4";
+        internal const string CurrentVersion = "1.0.5";
         private const string ManifestUrl = "https://github.com/987144016/codex-reset-radar/releases/latest/download/latest.json";
         private const string ReleasePrefix = "https://github.com/987144016/codex-reset-radar/releases/download/";
         private static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
@@ -2766,6 +2859,7 @@ namespace CodexResetRadar
                 TestAnnouncementTimes();
                 TestRecentMessages();
                 TestRecentResets();
+                TestBankedResets();
 
                 Console.WriteLine("SELF-TEST PASS");
                 Console.WriteLine("tests=" + count);
@@ -2851,10 +2945,10 @@ namespace CodexResetRadar
             string encoded = Convert.ToBase64String(Encoding.UTF8.GetBytes("Tweet:" + id)).Substring("VHdlZXQ6".Length);
             string profile = "VHdlZXQ6" + encoded + ":details,full_text:\"We will give one banked reset for every day you do not have access to Astra.\\n\\nFirst one will land in ~ 3 hours.\",created_at_ms:" + milliseconds.ToString(CultureInfo.InvariantCulture);
             List<RecentPost> parsed = RadarClient.ParseXProfileForTests(profile);
-            Assert(parsed.Count == 1 && parsed[0].Id == id && parsed[0].IsResetCard, "X profile banked reset is recorded as a reset card");
+            Assert(parsed.Count == 1 && parsed[0].Id == id && parsed[0].KindLabel == "重置卡", "X profile banked reset is recorded as a reset card");
             Assert(parsed[0].Text.Contains(Environment.NewLine), "X profile escape sequences are decoded");
             RadarSnapshot card = RadarClient.ParseRecentTimelineForTests(parsed, now);
-            Assert(card != null && card.Mode == RadarMode.OfficialWindow && card.TargetUtc == published.AddHours(3), "banked reset with about-hours countdown is detected");
+            Assert(card == null, "banked reset with a relative time cannot trigger a quota countdown");
 
             DateTimeOffset longPostPublished = DateTimeOffset.Parse("2026-12-01T20:00:00Z", CultureInfo.InvariantCulture);
             DateTimeOffset longPostNow = longPostPublished.AddHours(1);
@@ -2874,7 +2968,7 @@ namespace CodexResetRadar
 
             string cache = RadarClient.BuildCacheForTests(null, null, null, profile);
             RadarSnapshot cached = RadarClient.FromCache(cache, now);
-            Assert(cached != null && cached.RecentPosts.Count == 1 && cached.TargetUtc == published.AddHours(3), "recorded X messages survive the offline cache");
+            Assert(cached != null && cached.RecentPosts.Count == 1 && !cached.IsActionable && !cached.TargetUtc.HasValue, "cached cards remain visible without a countdown");
 
             string freshFeed = "{\"events\":[{\"id\":\"feed-fresh\",\"type\":\"boost\",\"summary\":\"A newer public post from the main feed.\",\"url\":\"https://x.test/feed-fresh\",\"announced_at\":\"2026-09-04T00:00:00Z\"}],\"tweets\":[{\"id\":\"timeline-newest\",\"text\":\"The actual newest public timeline post.\",\"url\":\"https://x.test/timeline-newest\",\"at\":\"2026-09-04T01:00:00Z\"}]}";
             List<RecentPost> parsedFeed = RadarClient.ParseFeedPostsForTests(freshFeed);
@@ -2892,7 +2986,7 @@ namespace CodexResetRadar
             }});
             List<RecentPost> replyPosts = RadarClient.MergeAllRecentPostsForTests(RadarClient.ParseFeedPostsForTests(replyFeed), null);
             RadarSnapshot replySignal = RadarClient.ParseRecentTimelineForTests(replyPosts, octoberNow);
-            Assert(replyPosts[0].KindLabel == "重置预告" && replySignal != null && replySignal.Mode == RadarMode.OfficialWindow, "reply inherits reset context from the linked parent post");
+            Assert(replyPosts[0].KindLabel == "额度重置" && replySignal != null && replySignal.Mode == RadarMode.OfficialWindow, "reply inherits reset context from the linked parent post");
             Assert(replySignal.TargetUtc == DateTimeOffset.Parse("2026-10-22T18:00:00Z", CultureInfo.InvariantCulture) && replySignal.IsDeadline && replySignal.Evidence.Contains("若作者实际指 PDT"), "before 10am PST is a deadline anchored to the author's Pacific date");
             string archiveAndTweet = new JavaScriptSerializer().Serialize(new {
                 events = new[] { new { id = "day13", type = "reset", summary = "Archive summary: reset landed at 20:41 UTC on our checks.", announced_at = "2026-10-17T20:41:01Z", source = "archive", reset_kind = "hard", url = "https://x.test/day13" } },
@@ -2908,7 +3002,7 @@ namespace CodexResetRadar
             List<RecentPost> orphanReply = RadarClient.MergeAllRecentPostsForTests(new List<RecentPost> { new RecentPost { Id = "orphan", Text = "Lands tomorrow before 10am PST.", ParentId = "absent", Url = "https://x.test/orphan", PublishedUtc = octoberNow.AddMinutes(-1) } }, null);
             Assert(RadarClient.ParseRecentTimelineForTests(orphanReply, octoberNow) == null, "unlinked landing reply is not promoted to a reset");
             RecentPost day15 = new RecentPost { Id = "day15", Text = "Day 15/ Nevermind, we're still cooking... and reset. Enjoy.", Url = "https://x.test/day15", PublishedUtc = DateTimeOffset.Parse("2026-10-20T06:33:48Z", CultureInfo.InvariantCulture) };
-            Assert(RadarClient.ParseRecentTimelineForTests(new List<RecentPost> { day15 }, day15.PublishedUtc.AddMinutes(5)).Mode == RadarMode.Confirmed && day15.IsResetCard, "Day 15 completed reset is recognized without Codex keyword");
+            Assert(RadarClient.ParseRecentTimelineForTests(new List<RecentPost> { day15 }, day15.PublishedUtc.AddMinutes(5)).Mode == RadarMode.Confirmed && day15.IsQuotaReset, "Day 15 completed reset is recognized without Codex keyword");
             RecentPost day8 = new RecentPost { Id = "day8", Text = "What would you like with your side of reset? It's done.", Url = "https://x.test/day8", PublishedUtc = DateTimeOffset.Parse("2026-10-13T05:06:06Z", CultureInfo.InvariantCulture) };
             Assert(RadarClient.ParseRecentTimelineForTests(new List<RecentPost> { day8 }, day8.PublishedUtc.AddMinutes(5)).Mode == RadarMode.Confirmed, "It's done reply is recognized as completed reset");
             RecentPost propagated = new RecentPost { Id = "propagated", Text = "Put the reset in the bag. All propagated.", Url = "https://x.test/propagated", PublishedUtc = DateTimeOffset.Parse("2026-10-11T04:01:09Z", CultureInfo.InvariantCulture) };
@@ -2928,7 +3022,7 @@ namespace CodexResetRadar
             second.Add(new RecentPost { Id = "post-0", Text = "message 0 with a fuller duplicate body", Url = "https://x.test/0", PublishedUtc = now });
             List<RecentPost> merged = RadarClient.MergeRecentPostsForTests(first, second);
             Assert(merged.Count == 10 && merged[0].Id == "post-0" && merged[0].Text.Contains("fuller") && merged[9].Id == "post-9", "recent records are deduplicated, sorted, and capped at ten");
-            first[10].Text = "We will give one banked reset. It will land in 3 hours.";
+            first[10].Text = "We will do a global reset. It will land in 3 hours.";
             List<RecentPost> allRecent = RadarClient.MergeAllRecentPostsForTests(first, null);
             RadarSnapshot eleventhCard = RadarClient.ParseRecentTimelineForTests(allRecent, now);
             Assert(allRecent.Count == 11 && allRecent[10].Id == "post-10", "all recent posts remain available to the detector");
@@ -3022,8 +3116,83 @@ namespace CodexResetRadar
             }
             var card = new RecentPost { Id = "banked", Text = "Banked reset is online", Url = "https://x.test/banked", PublishedUtc = now };
             RadarSnapshot available = RadarClient.ParseRecentTimelineForTests(new List<RecentPost> { card }, now);
-            Assert(available != null && available.StatusTitle.Contains("重置卡") && available.Mode != RadarMode.Confirmed
-                && !available.TargetUtc.HasValue, "a banked reset being online does not prove a global quota reset");
+            Assert(available == null && card.KindLabel == "重置卡", "a banked reset being online is just a recent message");
+        }
+
+        private static void TestBankedResets()
+        {
+            var json = new JavaScriptSerializer();
+            const string at = "2026-12-11T21:00:18Z";
+            const string end = "2026-12-12T04:00:00Z";
+            DateTimeOffset now = DateTimeOffset.Parse("2026-12-12T02:33:57Z", CultureInfo.InvariantCulture);
+            string[] cards = {
+                "Banked reset delivery window: arriving by 8pm PST for all paid ChatGPT Work and Codex users.",
+                "A new banked Codex reset will land in 2 hours.", "A banked-reset is landing by EOD.",
+                "Codex reset card arrives at 8pm PST.", "The banked reset is done.",
+                "A full banked reset for all subscribers, landing by end of day.",
+                "Codex users get a reset they can redeem later, arriving at 8pm PST."
+            };
+            foreach (string text in cards)
+            {
+                string entry = AnnouncementEvent("c", text, at, end);
+                string data = "{\"events\":[" + entry + "]}";
+                RadarSnapshot quiet = RadarClient.FromCache(RadarClient.BuildCacheForTests(data, null, null, null), now);
+                Assert(!quiet.IsActionable && quiet.TargetUtc == null && quiet.RecentPosts[0].KindLabel == "重置卡",
+                    "ignore a timed card even with a structured window: " + text);
+                Assert(!RadarClient.PostCaption(quiet.RecentPosts[0], quiet).Contains("最迟"), "card has no quota deadline in recent posts");
+            }
+            string global = AnnouncementEvent("g", "Global reset lands by 8pm PST.", at, null);
+            string card = AnnouncementEvent("c", "Banked reset lands by 9pm PST.", "2026-12-11T22:00:00Z", end);
+            string both = "{\"events\":[" + card + "," + global + "]}";
+            RadarSnapshot active = RadarClient.FromCache(RadarClient.BuildCacheForTests(both, null, null, null), now);
+            Assert(active.TargetUtc == DateTimeOffset.Parse(end) && active.SourceUrl.EndsWith("/g") && active.IsDeadline,
+                "a newer card cannot hide a real reset");
+            var week = new LocalQuotaWindow { IsGeneral = true, UsedPercent = 41, WindowSeconds = 604800, ResetUtc = now.AddDays(4) };
+            active.LocalQuota = new LocalQuotaInfo(new List<LocalQuotaWindow> { week });
+            Assert(active.GetUsageHint(now).Contains("59%") && active.GetUsageHint(now).Contains("尽快"), "show weekly remainder on a timed reset");
+            Assert(!active.GetUsageHint(DateTimeOffset.Parse(end)).Contains("尽快"), "stop suggesting use when the deadline passes");
+            week.UsedPercent = 100;
+            Assert(!active.GetUsageHint(now).Contains("尽快"), "no urgency if quota has already run out");
+            string reply = json.Serialize(new { tweets = new[] {
+                new { id = "c", text = "One banked reset for everyone.", at = at, url = "https://x.test/c", in_reply_to_tweet_id = (string)null },
+                new { id = "reply", text = "Lands by 8pm PST.", at = "2026-12-11T21:01:18Z", url = "https://x.test/reply", in_reply_to_tweet_id = "c" }
+            }});
+            string forecast = json.Serialize(new { official_signal = new { tweet_id = "reply", summary = "Landing by 8pm PST.", at = at,
+                url = "https://x.test/reply", window = new { end_at = end, target_kind = "deadline" } } });
+            RadarSnapshot linked = RadarClient.FromCache(RadarClient.BuildCacheForTests(reply, forecast, null, null), now);
+            Assert(!linked.IsActionable && linked.RecentPosts[0].KindLabel == "重置卡", "reply and matching forecast inherit card status");
+            string metadata = json.Serialize(new {
+                events = new[] { new { id = "reply", type = "credits", reset_kind = "banked", scope = "global", summary = "Delivery today.", announced_at = at, url = "https://x.test/reply" } },
+                tweets = new[] { new { id = "reply", text = "Codex reset by 8pm PST.", at = at, url = "https://x.test/reply" } }
+            });
+            RadarSnapshot tagged = RadarClient.FromCache(RadarClient.BuildCacheForTests(metadata, forecast, null, null), now);
+            Assert(!tagged.IsActionable && tagged.RecentPosts[0].KindLabel == "重置卡", "deduplication retains banked metadata even with global scope");
+            string bankForecast = forecast.Replace("{\"official_signal\"", "{\"reset_outlook\":{\"display_signal\":{\"tweet_id\":\"reply\",\"reset_type\":\"banked\"}},\"official_signal\"");
+            RadarSnapshot forecastOnly = RadarClient.ParseFeedForTests("{\"events\":[]}", bankForecast, now);
+            Assert(!forecastOnly.IsActionable && !forecastOnly.TargetUtc.HasValue, "a forecast-only banked window is not actionable");
+            RadarSnapshot untyped = RadarClient.ParseFeedForTests("{\"events\":[]}", forecast, now);
+            Assert(!untyped.GetUsageHint(now).Contains("尽快"), "a window without a reset type must not prompt spending quota");
+            string windowLabel = forecast.Replace("\"target_kind\"", "\"label\":\"Banked reset delivery\",\"target_kind\"");
+            Assert(!RadarClient.ParseFeedForTests("{\"events\":[]}", windowLabel, now).IsActionable, "forecast label alone can identify a card");
+            string backup = json.Serialize(new { items = new[] { new { external_id = "reply", content = "The banked reset is done.", published_at = at, url = "https://x.test/reply" } } });
+            Assert(!RadarClient.ParseDayclawForTests(backup, forecast, now).IsActionable, "backup cannot confirm card arrivals as quota resets");
+            RadarSnapshot mixed = ParsedAnnouncement("Full reset within the hour plus one additional banked reset.", at, DateTimeOffset.Parse(at).AddMinutes(5));
+            Assert(mixed.TargetUtc == DateTimeOffset.Parse(at).AddHours(1), "a bonus card must not suppress the accompanying full reset");
+            RadarSnapshot twoTimes = ParsedAnnouncement("Banked reset at 6pm PST. Global reset by 8pm PST.", at, now);
+            Assert(twoTimes.TargetUtc == DateTimeOffset.Parse(end) && twoTimes.IsDeadline, "only the global clause supplies the deadline");
+            Assert(ParsedAnnouncement("Global reset is coming. Banked reset arrives at 8pm PST.", at, now).TargetUtc == null, "a card time cannot be borrowed for an undated global reset");
+            string mixedTiming = AnnouncementEvent("m", "Global reset is coming. Banked reset arrives at 8pm PST.", at, end);
+            Assert(!RadarClient.ParseFeedForTests("{\"events\":[" + mixedTiming + "]}", null, now).TargetUtc.HasValue, "unattributed card window cannot time an undated quota reset");
+            var mixedForecast = forecast.Replace("Landing by 8pm PST.", "Global reset is coming. Banked reset arrives at 8pm PST.");
+            Assert(!RadarClient.ParseFeedForTests("{\"events\":[]}", mixedForecast, now).TargetUtc.HasValue, "ambiguous mixed forecast has no ETA");
+            string mixedFeed = json.Serialize(new {
+                events = new[] { new { id = "c", type = "reset", summary = "One banked reset.", announced_at = at, url = "https://x.test/c" } },
+                tweets = new[] { new { id = "c", text = "One banked reset. Full reset by 8pm PST.", at = at, url = "https://x.test/c" } }
+            });
+            Assert(RadarClient.ParseFeedForTests(mixedFeed, null, now).TargetUtc == DateTimeOffset.Parse(end), "retain a full quota announcement beyond a card-only excerpt");
+            string observedCard = card.Replace("\"pending\"", "\"confirmed\"");
+            RadarSnapshot pending = RadarClient.ParseFeedForTests("{\"events\":[" + observedCard + "," + global + "]}", null, now);
+            Assert(pending.SourceUrl.EndsWith("/g") && pending.Mode == RadarMode.OfficialWindow, "a confirmed card must not cancel a pending quota reset");
         }
 
         private static RadarSnapshot ParsedAnnouncement(string summary, string published, DateTimeOffset now)
